@@ -1,0 +1,57 @@
+{% comment %}
+  Auction lot card block (display-only)
+  Critical bid logic stays in app backend.
+{% endcomment %}
+
+<div class="auction-lot-card" data-auction-lot-id="{{ block.settings.lot_id }}">
+  <h3>{{ block.settings.title | escape }}</h3>
+  <p class="auction-lot-card__current-bid">Current bid: <span data-current-bid>--</span></p>
+  <p class="auction-lot-card__reserve">Reserve: <span data-reserve-met>--</span></p>
+  <p class="auction-lot-card__countdown">Ends in: <span data-countdown>--</span></p>
+  <a href="{{ routes.root_url }}apps/auction/lots/{{ block.settings.lot_id }}--{{ block.settings.handle_hint | escape }}">View lot</a>
+</div>
+
+<script>
+(() => {
+  const root = document.currentScript?.previousElementSibling;
+  if (!root) return;
+  const lotId = root.getAttribute('data-auction-lot-id');
+
+  async function render() {
+    try {
+      const shopDomain = window.Shopify?.shop;
+      const res = await fetch(`/apps/auction/public/lots/${lotId}?shopDomain=${encodeURIComponent(shopDomain)}`);
+      if (!res.ok) return;
+      const lot = await res.json();
+      root.querySelector('[data-current-bid]').textContent = lot.currentBid ? `$${lot.currentBid}` : 'No bids';
+      root.querySelector('[data-reserve-met]').textContent = lot.reserveMet ? 'Met' : 'Not met';
+
+      const endAt = new Date(lot.finalCloseTime).getTime();
+      const tick = () => {
+        const remaining = Math.max(endAt - Date.now(), 0);
+        const m = Math.floor((remaining / 1000 % 3600) / 60);
+        const s = Math.floor(remaining / 1000 % 60);
+        root.querySelector('[data-countdown]').textContent = `${m}m ${s}s`;
+      };
+      tick();
+      setInterval(tick, 1000);
+    } catch (_e) {
+      // graceful degradation: keep static content
+    }
+  }
+
+  render();
+})();
+</script>
+
+{% schema %}
+{
+  "name": "Auction lot card",
+  "target": "section",
+  "settings": [
+    { "type": "text", "id": "lot_id", "label": "Lot ID" },
+    { "type": "text", "id": "title", "label": "Fallback title", "default": "Auction Lot" },
+    { "type": "text", "id": "handle_hint", "label": "SEO handle hint", "default": "collectible-lot" }
+  ]
+}
+{% endschema %}
