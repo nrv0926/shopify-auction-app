@@ -1,0 +1,405 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+/// Concurrency notes:
+/// 1) Bid placement should run in SERIALIZABLE/REPEATABLE-READ transactions and lock AuctionLot row (`SELECT ... FOR UPDATE`) by `id`.
+/// 2) `AuctionLot.version` supports optimistic concurrency when row locking is not used (compare-and-increment on update).
+/// 3) `Bid` rows are immutable append-only history; never update bid amount after insert.
+
+enum AuctionStatus {
+  DRAFT
+  SCHEDULED
+  LIVE
+  ENDED
+  CANCELLED
+  ARCHIVED
+}
+
+enum LotStatus {
+  DRAFT
+  SCHEDULED
+  LIVE
+  EXTENDED
+  ENDED
+  SOLD
+  UNSOLD
+  CANCELLED
+}
+
+enum BidStatus {
+  ACCEPTED
+  LEADING
+  OUTBID
+  WINNING
+  REJECTED
+  CANCELLED
+}
+
+enum SettlementStatus {
+  PENDING
+  CHECKOUT_CREATED
+  CHECKOUT_COMPLETED
+  PAID
+  FAILED
+  VOIDED
+}
+
+enum NotificationStatus {
+  PENDING
+  PROCESSING
+  SENT
+  FAILED
+  CANCELLED
+}
+
+enum NotificationType {
+  OUTBID
+  LOT_ENDING_SOON
+  LOT_WON
+  LOT_UNSOLD
+  SETTLEMENT_PENDING
+  SETTLEMENT_PAID
+}
+
+enum IdempotencyStatus {
+  IN_PROGRESS
+  COMPLETED
+  FAILED
+}
+
+model Shop {
+  id                  String              @id @default(cuid())
+  shopDomain          String              @unique
+  shopifyShopId       String?             @unique
+  installedAt         DateTime            @default(now())
+  uninstalledAt       DateTime?
+  createdAt           DateTime            @default(now())
+  updatedAt           DateTime            @updatedAt
+
+  userSessions        UserSession[]
+  auctions            Auction[]
+  auctionLots         AuctionLot[]
+  bids                Bid[]
+  maxBids             MaxBid[]
+  bidIncrementRules   BidIncrementRule[]
+  consignors          Consignor[]
+  settlements         Settlement[]
+  notificationEvents  NotificationEvent[]
+  auditLogs           AuditLog[]
+  bidRequestIdempotencies BidRequestIdempotency[]
+}
+
+model UserSession {
+  id                String    @id
+  shopId            String
+  shop              Shop      @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  state             String
+  isOnline          Boolean
+  scope             String?
+  expiresAt         DateTime?
+  accessToken       String
+  shopifyUserId     String?
+  shopifyCustomerId String?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([shopId, isOnline])
+  @@index([shopId, expiresAt])
+}
+
+model Auction {
+  id                String         @id @default(cuid())
+  shopId            String
+  shop              Shop           @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  title             String
+  description       String?
+  startsAt          DateTime
+  endsAt            DateTime
+  timezone          String         @default("UTC")
+  status            AuctionStatus  @default(DRAFT)
+  publishedAt       DateTime?
+  cancelledAt       DateTime?
+  createdByUserId   String?
+  createdAt         DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
+
+  lots              AuctionLot[]
+  notifications     NotificationEvent[]
+  auditLogs         AuditLog[]
+
+  @@index([shopId, status, startsAt])
+  @@index([shopId, status, endsAt])
+}
+
+model AuctionLot {
+  id                        String       @id @default(cuid())
+  shopId                    String
+  shop                      Shop         @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  auctionId                 String
+  auction                   Auction      @relation(fields: [auctionId], references: [id], onDelete: Cascade)
+
+  lotNumber                 Int
+  title                     String
+  description               String?
+
+  shopifyProductId          String
+  shopifyVariantId          String
+
+  consignorId               String?
+  consignor                 Consignor?   @relation(fields: [consignorId], references: [id], onDelete: SetNull)
+
+  status                    LotStatus    @default(DRAFT)
+  startsAt                  DateTime
+  scheduledEndAt            DateTime
+  finalCloseTime            DateTime
+
+  openingBid                Decimal      @db.Decimal(12, 2)
+  reservePrice              Decimal?     @db.Decimal(12, 2)
+  reserveMet                Boolean      @default(false)
+
+  buyNowEnabled             Boolean      @default(false)
+  buyNowPrice               Decimal?     @db.Decimal(12, 2)
+
+  bidIncrementRuleId        String?
+  bidIncrementRule          BidIncrementRule? @relation(fields: [bidIncrementRuleId], references: [id], onDelete: SetNull)
+
+  currentHighestBidAmount   Decimal?     @db.Decimal(12, 2)
+  currentWinningBidId       String?
+  currentWinningBid         Bid?         @relation("CurrentWinningBid", fields: [currentWinningBidId], references: [id], onDelete: SetNull)
+  currentWinningCustomerId  String?
+
+  extensionWindowSeconds    Int          @default(120)
+  extensionDurationSeconds  Int          @default(120)
+  maxExtensions             Int          @default(10)
+  extensionCount            Int          @default(0)
+
+  version                   Int          @default(0)
+
+  closedAt                  DateTime?
+  createdAt                 DateTime     @default(now())
+  updatedAt                 DateTime     @updatedAt
+
+  bids                      Bid[]
+  maxBids                   MaxBid[]
+  settlement                Settlement?
+  notificationEvents        NotificationEvent[]
+  auditLogs                 AuditLog[]
+
+  @@unique([auctionId, lotNumber])
+  @@index([shopId, status, finalCloseTime])
+  @@index([shopId, auctionId, status])
+  @@index([shopId, shopifyProductId])
+  @@index([shopId, shopifyVariantId])
+  @@index([status, finalCloseTime])
+}
+
+model Bid {
+  id                 String      @id @default(cuid())
+  shopId             String
+  shop               Shop        @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  lotId              String
+  lot                AuctionLot  @relation(fields: [lotId], references: [id], onDelete: Cascade)
+
+  bidderSessionId    String?
+  bidderSession      UserSession? @relation(fields: [bidderSessionId], references: [id], onDelete: SetNull)
+
+  shopifyCustomerId  String
+  bidderEmail        String?
+
+  amount             Decimal     @db.Decimal(12, 2)
+  status             BidStatus   @default(ACCEPTED)
+  isAutoBid          Boolean     @default(false)
+  bidSequence        Int
+
+  placedAt           DateTime    @default(now())
+  createdAt          DateTime    @default(now())
+
+  winningLotCurrent  AuctionLot[] @relation("CurrentWinningBid")
+  maxBidSource       MaxBid?
+  settlement         Settlement?
+  notificationEvents NotificationEvent[]
+  auditLogs          AuditLog[]
+
+  @@unique([lotId, bidSequence])
+  @@index([shopId, lotId, placedAt])
+  @@index([shopId, shopifyCustomerId, placedAt])
+}
+
+model MaxBid {
+  id                 String      @id @default(cuid())
+  shopId             String
+  shop               Shop        @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  lotId              String
+  lot                AuctionLot  @relation(fields: [lotId], references: [id], onDelete: Cascade)
+
+  shopifyCustomerId  String
+  bidderSessionId    String?
+  bidderSession      UserSession? @relation(fields: [bidderSessionId], references: [id], onDelete: SetNull)
+
+  maxAmount          Decimal     @db.Decimal(12, 2)
+  active             Boolean     @default(true)
+  createdAt          DateTime    @default(now())
+  updatedAt          DateTime    @updatedAt
+
+  sourceBidId        String?     @unique
+  sourceBid          Bid?        @relation(fields: [sourceBidId], references: [id], onDelete: SetNull)
+
+  @@unique([lotId, shopifyCustomerId])
+  @@index([shopId, lotId, active])
+}
+
+model BidIncrementRule {
+  id                 String      @id @default(cuid())
+  shopId             String
+  shop               Shop        @relation(fields: [shopId], references: [id], onDelete: Cascade)
+
+  name               String
+  isDefault          Boolean     @default(false)
+  fixedIncrement     Decimal?    @db.Decimal(12, 2)
+  tiersJson          Json?
+
+  createdAt          DateTime    @default(now())
+  updatedAt          DateTime    @updatedAt
+
+  lots               AuctionLot[]
+
+  @@unique([shopId, name])
+  @@index([shopId, isDefault])
+}
+
+model Consignor {
+  id                 String      @id @default(cuid())
+  shopId             String
+  shop               Shop        @relation(fields: [shopId], references: [id], onDelete: Cascade)
+
+  externalRef        String?
+  displayName        String
+  email              String?
+  phone              String?
+
+  payoutType         String?
+  payoutValue        Decimal?    @db.Decimal(12, 2)
+
+  createdAt          DateTime    @default(now())
+  updatedAt          DateTime    @updatedAt
+
+  lots               AuctionLot[]
+
+  @@index([shopId, displayName])
+  @@unique([shopId, externalRef])
+}
+
+model Settlement {
+  id                 String           @id @default(cuid())
+  shopId             String
+  shop               Shop             @relation(fields: [shopId], references: [id], onDelete: Cascade)
+
+  lotId              String           @unique
+  lot                AuctionLot       @relation(fields: [lotId], references: [id], onDelete: Cascade)
+
+  winningBidId       String?
+  winningBid         Bid?             @relation(fields: [winningBidId], references: [id], onDelete: SetNull)
+
+  shopifyOrderId     String?
+  shopifyDraftOrderId String?
+  checkoutUrl        String?
+
+  status             SettlementStatus @default(PENDING)
+  amount             Decimal?         @db.Decimal(12, 2)
+
+  settledAt          DateTime?
+  failedReason       String?
+
+  createdAt          DateTime         @default(now())
+  updatedAt          DateTime         @updatedAt
+
+  @@index([shopId, status, updatedAt])
+}
+
+model NotificationEvent {
+  id                 String             @id @default(cuid())
+  shopId             String
+  shop               Shop               @relation(fields: [shopId], references: [id], onDelete: Cascade)
+
+  auctionId          String?
+  auction            Auction?           @relation(fields: [auctionId], references: [id], onDelete: SetNull)
+
+  lotId              String?
+  lot                AuctionLot?        @relation(fields: [lotId], references: [id], onDelete: SetNull)
+
+  bidId              String?
+  bid                Bid?               @relation(fields: [bidId], references: [id], onDelete: SetNull)
+
+  shopifyCustomerId  String?
+  type               NotificationType
+  status             NotificationStatus @default(PENDING)
+
+  channel            String             @default("email")
+  payload            Json
+  lastError          String?
+  attempts           Int                @default(0)
+  nextAttemptAt      DateTime?
+  processedAt        DateTime?
+
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+
+  @@index([shopId, status, nextAttemptAt])
+  @@index([lotId, type, createdAt])
+  @@index([shopId, shopifyCustomerId, type, createdAt])
+}
+
+model AuditLog {
+  id                 String      @id @default(cuid())
+  shopId             String
+  shop               Shop        @relation(fields: [shopId], references: [id], onDelete: Cascade)
+
+  auctionId          String?
+  auction            Auction?    @relation(fields: [auctionId], references: [id], onDelete: SetNull)
+
+  lotId              String?
+  lot                AuctionLot? @relation(fields: [lotId], references: [id], onDelete: SetNull)
+
+  bidId              String?
+  bid                Bid?        @relation(fields: [bidId], references: [id], onDelete: SetNull)
+
+  actorType          String
+  actorId            String?
+  action             String
+  payload            Json
+
+  createdAt          DateTime    @default(now())
+
+  @@index([shopId, createdAt])
+  @@index([lotId, createdAt])
+  @@index([auctionId, createdAt])
+  @@index([bidId, createdAt])
+}
+
+
+model BidRequestIdempotency {
+  id              String            @id @default(cuid())
+  shopId          String
+  shop            Shop              @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  lotId           String
+  shopifyCustomerId String
+  idempotencyKey  String
+  requestHash     String
+  status          IdempotencyStatus @default(IN_PROGRESS)
+  responseCode    Int?
+  responseBody    Json?
+  errorCode       String?
+  expiresAt       DateTime
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+
+  @@unique([shopId, lotId, shopifyCustomerId, idempotencyKey])
+  @@index([shopId, createdAt])
+  @@index([expiresAt])
+}
